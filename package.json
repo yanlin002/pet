@@ -1,0 +1,35 @@
+{
+  "name": "pachongmoni",
+  "version": "0.1.0",
+  "description": "A glowing skeletal centipede desktop pet prototype.",
+  "type": "module",
+  "main": "dist-electron/main.js",
+  "scripts": {
+    "predev": "node scripts/cleanup-dev.mjs && node scripts/ensure-electron.mjs",
+    "dev": "set PET_DEV_PORT=5188&& concurrently -k \"vite --host 127.0.0.1 --port 5188 --strictPort\" \"wait-on tcp:5188 && npm run build:electron && electron .\"",
+    "build": "npm run typecheck && npm run build:electron && vite build",
+    "build:electron": "node scripts/clean-electron.mjs && tsc -p tsconfig.electron.json",
+    "repair:electron": "set ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/&& npm rebuild electron",
+    "typecheck": "tsc -p tsconfig.app.json --noEmit && tsc -p tsconfig.electron.json --noEmit",
+    "preview": "vite preview --host 127.0.0.1"
+  },
+  "keywords": [
+    "desktop-pet",
+    "electron",
+    "canvas",
+    "inverse-kinematics"
+  ],
+  "author": "",
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "concurrently": "^9.1.2",
+    "electron": "^35.1.5",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.3",
+    "wait-on": "^8.0.3"
+  },
+  "dependencies": {
+    "uiohook-napi": "^1.5.5"
+  }
+}
