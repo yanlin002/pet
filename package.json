@@ -5,6 +5,7 @@
   "type": "module",
   "main": "dist-electron/main.js",
   "scripts": {
+    "test": "node --test tests/creature.test.mjs",
     "predev": "node scripts/cleanup-dev.mjs && node scripts/ensure-electron.mjs",
     "dev": "set PET_DEV_PORT=5188&& concurrently -k \"vite --host 127.0.0.1 --port 5188 --strictPort\" \"wait-on tcp:5188 && npm run build:electron && electron .\"",
     "build": "npm run typecheck && npm run build:electron && vite build",

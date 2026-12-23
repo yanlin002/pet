@@ -7,11 +7,12 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 let petWindow: BrowserWindow | null = null;
 let panelWindow: BrowserWindow | null = null;
 let clickThrough = true;
-let petMode: PetMode = "idle";
+let petMode: PetMode = "follow";
 let hookStatus: HookStatus = { available: false, message: "Global mouse hook is starting." };
 let hookStarted = false;
-let lastFollowAt = 0;
 let lastClickAt = 0;
+let lastMotionAt = 0;
+let lastFollowPoint: Electron.Point | null = null;
 let followPoller: NodeJS.Timeout | null = null;
 let panelControlPoller: NodeJS.Timeout | null = null;
 let configState: Record<string, number> = {};
@@ -20,12 +21,12 @@ let diagnostics: MouseDiagnostics = {
   hookClicks: 0,
   hookMoves: 0,
   targetsSent: 0,
-  mode: "idle",
+  mode: petMode,
   lastEvent: "none",
 };
 
 const isDev = !app.isPackaged;
-const FOLLOW_THROTTLE_MS = 33;
+const FOLLOW_THROTTLE_MS = 16;
 const PET_WINDOW_TOP_HIDE = 72;
 
 type PetMode = "idle" | "click" | "follow";
@@ -109,9 +110,9 @@ function createPetWindow(): void {
   });
   void petWindow.loadURL(appUrl("pet"));
 
-  petWindow.webContents.once("did-finish-load", () => {
-    setClickThrough(true);
-    sendModeToWindows();
+  petWindow.webContents.on("did-finish-load", () => {
+    setClickThrough(clickThrough);
+    setPetMode(petMode);
     sendHookStatusToWindows();
     if (Object.keys(configState).length > 0) {
       sendConfigToPet(configState);
@@ -225,10 +226,6 @@ function setPetMode(mode: PetMode): PetMode {
   sendDiagnosticsToPanel();
   updateFollowPolling();
 
-  if (petMode === "follow") {
-    sendTargetFromScreenPoint(screen.getCursorScreenPoint(), "follow");
-  }
-
   return petMode;
 }
 
@@ -254,7 +251,7 @@ function screenPointToPetPoint(point: { x: number; y: number }): { x: number; y:
 }
 
 function isInPanelWindow(point: { x: number; y: number }): boolean {
-  if (!panelWindow || panelWindow.isDestroyed()) {
+  if (!panelWindow || panelWindow.isDestroyed() || !panelWindow.isVisible()) {
     return false;
   }
 
@@ -321,17 +318,11 @@ function sendTargetFromScreenPoint(point: { x: number; y: number }, source: "cli
     targetsSent: diagnostics.targetsSent + 1,
     lastEvent: `${source} target ${Math.round(point.x)},${Math.round(point.y)}`,
   };
-  console.log(`[pet] target source=${source} screen=${Math.round(point.x)},${Math.round(point.y)} local=${Math.round(localPoint.x)},${Math.round(localPoint.y)}`);
   sendDiagnosticsToPanel();
   petWindow.webContents.send("pet:set-target", {
     ...localPoint,
     source,
   });
-  void petWindow.webContents
-    .executeJavaScript(`window.__petRuntime?.setTarget(${JSON.stringify({ ...localPoint, source })})`, true)
-    .catch((error: unknown) => {
-      console.error("[pet] direct renderer target failed", error);
-    });
 }
 
 function sendConfigToPet(config: Record<string, number>): Record<string, number> {
@@ -480,7 +471,7 @@ function handleGlobalClick(event: MouseHookEvent): void {
   }
   lastClickAt = now;
 
-  const point = { x: event.x, y: event.y };
+  const point = hookPoint(event);
   if (isInPanelWindow(point)) {
     trySetPanelModeFromScreenPoint(point);
     return;
@@ -493,45 +484,34 @@ function handleGlobalClick(event: MouseHookEvent): void {
   sendTargetFromScreenPoint(point, "click");
 }
 
-function handleGlobalMouseMove(event: MouseHookEvent): void {
-  diagnostics = {
-    ...diagnostics,
-    hookMoves: diagnostics.hookMoves + 1,
-  };
+function hookPoint({ x, y }: MouseHookEvent): Electron.Point {
+  return process.platform === "darwin" ? { x, y } : screen.screenToDipPoint({ x, y });
+}
 
-  if (petMode !== "follow") {
-    return;
-  }
-
-  const now = Date.now();
-  if (now - lastFollowAt < FOLLOW_THROTTLE_MS) {
-    return;
-  }
-  lastFollowAt = now;
-
-  const point = { x: event.x, y: event.y };
-  if (isInPanelWindow(point)) {
-    return;
-  }
-
+function followCursor(point: Electron.Point): void {
+  if (lastFollowPoint?.x === point.x && lastFollowPoint.y === point.y) return;
+  if (isInPanelWindow(point)) return;
+  lastFollowPoint = point;
   sendTargetFromScreenPoint(point, "follow");
 }
 
+function handleGlobalMouseMove(event: MouseHookEvent): void {
+  diagnostics.hookMoves++;
+  if (petMode !== "follow" || Date.now() - lastMotionAt < FOLLOW_THROTTLE_MS) return;
+  lastMotionAt = Date.now();
+  followCursor(hookPoint(event));
+}
+
 function updateFollowPolling(): void {
-  if (followPoller) {
-    clearInterval(followPoller);
-    followPoller = null;
-  }
+  if (followPoller) clearInterval(followPoller);
+  followPoller = null;
+  lastFollowPoint = null;
+  if (petMode !== "follow") return;
 
-  if (petMode !== "follow") {
-    return;
-  }
-
+  followCursor(screen.getCursorScreenPoint());
+  // Recover missed final events and keep following even without a native hook.
   followPoller = setInterval(() => {
-    const point = screen.getCursorScreenPoint();
-    if (!isInPanelWindow(point)) {
-      sendTargetFromScreenPoint(point, "follow");
-    }
+    if (Date.now() - lastMotionAt >= FOLLOW_THROTTLE_MS) followCursor(screen.getCursorScreenPoint());
   }, FOLLOW_THROTTLE_MS);
 }
 

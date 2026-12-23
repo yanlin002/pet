@@ -53,13 +53,13 @@ function mountPet(container: HTMLDivElement): void {
 
   function setTarget(point: { x: number; y: number; source?: string }): void {
     if (point.source === "follow") {
+      if (dragStarted) return;
       engine.setMode("follow");
     }
     if (point.source === "click" || point.source === "shortcut") {
       engine.setMode("click");
     }
     engine.setTarget({ x: point.x, y: point.y });
-    console.log(`target ${Math.round(point.x)},${Math.round(point.y)} source=${point.source ?? "unknown"}`);
   }
 
   function updateConfig(config: Partial<CreatureConfig>): void {
@@ -101,6 +101,9 @@ function mountPet(container: HTMLDivElement): void {
   });
 
   canvas.addEventListener("pointermove", (event) => {
+    if (!window.desktopPet && activePointerId === null) {
+      setTarget({ x: event.clientX, y: event.clientY, source: "follow" });
+    }
     if (event.pointerId !== activePointerId || !dragCandidate) {
       return;
     }
@@ -181,9 +184,9 @@ function mountPanel(container: HTMLDivElement): void {
         <button class="icon-button" id="close-button" title="Close">x</button>
       </header>
       <div class="segmented" aria-label="Mode">
-        <button data-mode="idle" class="is-active">Idle</button>
+        <button data-mode="idle">Idle</button>
         <button data-mode="click">Click</button>
-        <button data-mode="follow">Follow</button>
+        <button data-mode="follow" class="is-active">Follow</button>
       </div>
       <label>
         <span>Speed</span>

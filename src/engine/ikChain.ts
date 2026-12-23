@@ -1,4 +1,4 @@
-import { add, distance, normalize, scale, sub, type Vec2 } from "./vector";
+import { fromAngle, add, distance, normalize, scale, sub, type Vec2 } from "./vector";
 
 interface IKNode {
   position: Vec2;
@@ -43,8 +43,8 @@ export class IKChain2D {
     }
   }
 
-  moveHeadTo(targetPosition: Vec2): void {
-    this.computeMoveHeadTo(targetPosition);
+  moveHeadTo(targetPosition: Vec2, maxBend = Math.PI): void {
+    this.computeMoveHeadTo(targetPosition, maxBend);
   }
 
   moveTailTo(targetPosition: Vec2): void {
@@ -98,7 +98,7 @@ export class IKChain2D {
     return this.nodes.reduce((sum, node) => sum + node.length, 0);
   }
 
-  private computeMoveHeadTo(targetPosition: Vec2): void {
+  private computeMoveHeadTo(targetPosition: Vec2, maxBend = Math.PI): void {
     if (this.nodes.length === 0) {
       return;
     }
@@ -108,16 +108,16 @@ export class IKChain2D {
     for (let index = 1; index < this.nodes.length; index += 1) {
       const current = this.nodes[index];
       const previous = this.nodes[index - 1];
-      const segmentDistance = distance(previous.position, current.position);
-
-      if (segmentDistance < 0.0001) {
-        break;
+      const offset = sub(current.position, previous.position);
+      let angle = Math.atan2(offset.y, offset.x);
+      if (index > 1 && maxBend < Math.PI) {
+        const prior = sub(previous.position, this.nodes[index - 2].position);
+        const axis = Math.atan2(prior.y, prior.x);
+        const delta = angle - axis;
+        const bend = Math.atan2(Math.sin(delta), Math.cos(delta));
+        angle = axis + Math.max(-maxBend, Math.min(maxBend, bend));
       }
-
-      current.position = add(
-        previous.position,
-        scale(sub(current.position, previous.position), previous.length / segmentDistance),
-      );
+      current.position = add(previous.position, scale(fromAngle(angle), previous.length));
     }
   }
 

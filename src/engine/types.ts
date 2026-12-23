@@ -44,7 +44,6 @@ export interface LegState {
   stepProgress: number;
   phaseOffset: number;
   lastPhase: number;
-  wasSwinging: boolean;
   stepState: LegStepState;
   chainPoints: Vec2[];
 }

@@ -8,6 +8,7 @@ import {
   normalize,
   perpendicular,
   scale,
+  smoothstep,
   sub,
   vec,
   type Vec2,
@@ -19,30 +20,27 @@ import type {
   CreatureConfig,
   CreatureSnapshot,
   LegState,
-  LegStepState,
   SegmentState,
 } from "./types";
 
 const EDGE_PADDING = 72;
+const FOLLOW_GAP = 28;
+const MAX_BEND = 0.32; // radians between adjacent segments
 
 interface LegPairState {
   segmentIndex: number;
-  state: LegStepState;
-  moveLerp: number;
   left: LegState;
   right: LegState;
-  chainLeft: IKChain2D;
-  chainRight: IKChain2D;
 }
 
 export const defaultConfig: CreatureConfig = {
   segmentCount: 31,
   segmentLength: 15,
-  legPairs: 19,
+  legPairs: 27,
   legLength: 42,
-  speed: 150,
+  speed: 245,
   damping: 0.88,
-  turnResponsiveness: 7.5,
+  turnResponsiveness: 4.3,
   bodyWave: 0.18,
   glow: 0.85,
   stepDuration: 0.22,
@@ -64,6 +62,8 @@ export class CentipedeEngine {
   private target: Vec2 = vec(500, 300);
   private velocity: Vec2 = vec();
   private time = 0;
+  private heading = 0;
+  private gait = 0;
   private hasTarget = false;
 
   constructor(config: CreatureConfig = defaultConfig) {
@@ -114,10 +114,6 @@ export class CentipedeEngine {
     for (const pair of this.legPairs) {
       this.translateLeg(pair.left, applied);
       this.translateLeg(pair.right, applied);
-      pair.chainLeft.translate(applied);
-      pair.chainRight.translate(applied);
-      pair.state = "idle";
-      pair.moveLerp = 0;
     }
 
     this.target = add(this.target, applied);
@@ -149,15 +145,21 @@ export class CentipedeEngine {
 
   update(dt: number): CreatureSnapshot {
     const safeDt = clamp(dt, 0.001, 0.05);
+    // Keep fast steps and sharp turns stable on slower displays.
+    const rate = Math.max(120, this.config.speed / (this.stride * 0.1));
+    const steps = Math.ceil(safeDt * rate);
+    for (let i = 0; i < steps; i++) this.advance(safeDt / steps);
+    return this.snapshot();
+  }
+
+  private advance(safeDt: number): void {
     this.time += safeDt;
 
     const target = this.resolveBehaviorTarget(safeDt);
     const headPosition = this.advanceHead(target, safeDt);
-    this.bodyChain.moveHeadTo(headPosition);
+    this.bodyChain.moveHeadTo(headPosition, MAX_BEND);
     this.syncSegmentsFromBodyChain();
     this.updateLegPairs(safeDt);
-
-    return this.snapshot();
   }
 
   private get legs(): LegState[] {
@@ -165,12 +167,17 @@ export class CentipedeEngine {
   }
 
   private rebuild(bounds: Bounds): void {
-    const center = vec(bounds.width * 0.52, bounds.height * 0.52);
+    const center = this.segments[0]?.position ?? vec(bounds.width * 0.52, bounds.height * 0.52);
+    const oldSegments = this.segments;
     this.bodyChain = new IKChain2D();
     this.segments = [];
 
     for (let index = 0; index < this.config.segmentCount; index += 1) {
-      const position = vec(center.x - index * this.config.segmentLength, center.y + Math.sin(index * 0.45) * 18);
+      // Resizing the pet should not teleport it or change the rest length of its spine.
+      const angle = oldSegments[index]?.angle ?? oldSegments.at(-1)?.angle ?? Math.sin(index * 0.45) * 0.34;
+      const position = index === 0
+        ? center
+        : sub(this.segments[index - 1].position, scale(fromAngle(angle), this.config.segmentLength));
       this.bodyChain.addNode(position);
       this.segments.push({
         position,
@@ -179,8 +186,7 @@ export class CentipedeEngine {
       });
     }
 
-    this.target = add(center, vec(160, 0));
-    this.velocity = vec();
+    if (!this.hasTarget) this.target = add(center, vec(160, 0));
     this.syncSegmentsFromBodyChain();
     this.legPairs = [];
 
@@ -195,34 +201,23 @@ export class CentipedeEngine {
   private createLegPair(segmentIndex: number, pairIndex: number): LegPairState {
     const left = this.createLeg(segmentIndex, -1, pairIndex);
     const right = this.createLeg(segmentIndex, 1, pairIndex);
-    const chainLeft = this.createLegChain(left.root, left.foot, -1);
-    const chainRight = this.createLegChain(right.root, right.foot, 1);
-
-    return {
-      segmentIndex,
-      state: "idle",
-      moveLerp: 0,
-      left,
-      right,
-      chainLeft,
-      chainRight,
-    };
+    return { segmentIndex, left, right };
   }
 
   private createLeg(segmentIndex: number, side: -1 | 1, pairIndex: number): LegState {
     const bodyWidth = this.config.bodyWidth;
-    const localRoot = vec(side * bodyWidth, this.config.segmentLength * 0.52);
-    const localDefaultFoot = vec(side * (bodyWidth + this.config.legLength * 0.75), 0);
+    const localRoot = vec(side * bodyWidth, this.config.segmentLength * 0.12);
+    const localDefaultFoot = vec(side * (bodyWidth + this.config.legLength * 0.7), 0);
     const segment = this.segments[segmentIndex] ?? this.segments[0];
     const root = this.localToWorld(segment, localRoot);
     const foot = this.localToWorld(segment, localDefaultFoot);
-    const chainPoints = this.createLegRestPoints(root, foot, side);
+    const chainPoints = this.legJoints(root, foot, side);
 
     return {
       side,
       segmentIndex,
       root,
-      knee: chainPoints[1] ?? lerp(root, foot, 0.35),
+      knee: chainPoints[1],
       foot,
       defaultFoot: foot,
       plantedFoot: foot,
@@ -234,27 +229,19 @@ export class CentipedeEngine {
       stepProgress: 0,
       phaseOffset: pairIndex * this.config.phaseSpacing + (side === 1 ? 0.5 : 0),
       lastPhase: 0,
-      wasSwinging: false,
       stepState: "idle",
       chainPoints,
     };
   }
 
-  private createLegChain(root: Vec2, foot: Vec2, side: -1 | 1): IKChain2D {
-    const chain = new IKChain2D();
-    for (const point of this.createLegRestPoints(root, foot, side)) {
-      chain.addNode(point);
-    }
-    return chain;
-  }
-
-  private createLegRestPoints(root: Vec2, foot: Vec2, side: -1 | 1): Vec2[] {
-    const direction = normalize(sub(foot, root));
-    const normal = scale(perpendicular(direction), side);
-    const span = Math.max(distance(root, foot), this.config.legLength * 0.72);
-    const femur = add(add(root, scale(direction, span * 0.28)), scale(normal, this.config.legLength * 0.2));
-    const tibia = add(add(root, scale(direction, span * 0.64)), scale(normal, -this.config.legLength * 0.08));
-    return [root, femur, tibia, foot];
+  private legJoints(root: Vec2, foot: Vec2, side: number): Vec2[] {
+    // The first and last links are parallel. Together they form one side of
+    // an isosceles triangle, so the three lengths stay at 30%, 50%, 20%.
+    const span = sub(foot, root);
+    const reach = this.config.legLength;
+    const height = Math.sqrt(Math.max(0, reach * reach - length(span) ** 2));
+    const outer = add(span, scale(perpendicular(normalize(span)), side * height));
+    return [root, add(root, scale(outer, 0.3)), sub(foot, scale(outer, 0.2)), foot];
   }
 
   private resolveBehaviorTarget(dt: number): Vec2 {
@@ -286,13 +273,28 @@ export class CentipedeEngine {
       return head.position;
     }
 
-    const minApproach = this.mode === "follow" ? 0.38 : 0.18;
-    const desired = scale(normalize(toTarget), this.config.speed * clamp(targetDistance / 90, minApproach, 1.15));
+    const remaining = Math.max(0, targetDistance - (this.mode === "follow" ? FOLLOW_GAP : 0));
+    if (remaining < 0.6) {
+      this.velocity = vec();
+      return head.position;
+    }
+    const bearing = Math.atan2(toTarget.y, toTarget.x);
+    const delta = bearing - this.heading;
+    const turn = Math.atan2(Math.sin(delta), Math.cos(delta));
+    const limit = this.config.turnResponsiveness * dt;
+    this.heading += clamp(turn, -limit, limit);
 
-    this.velocity = lerp(this.velocity, desired, clamp(dt * this.config.turnResponsiveness, 0, 1));
-    const drag = this.mode === "idle" ? this.config.damping : 0.985;
-    this.velocity = scale(this.velocity, Math.pow(drag, dt * 60));
-    return this.keepInBounds(add(head.position, scale(this.velocity, dt)));
+    // Slow into tight bends and brake before reaching the cursor.
+    const cruise = this.config.speed * (0.7 + 0.3 * Math.max(0, Math.cos(turn)));
+    const desired = Math.min(cruise, remaining * 5);
+    const response = this.mode === "idle" ? 1 - this.config.damping : 0.25;
+    const speed = length(this.velocity) + (desired - length(this.velocity)) * (1 - (1 - response) ** (60 * dt));
+    const travel = Math.min(remaining, speed * dt);
+    const wave = this.config.bodyWave * Math.sin(this.gait * Math.PI) * clamp(remaining / 70, 0, 1);
+    const next = this.keepInBounds(add(head.position, scale(fromAngle(this.heading + wave), travel)));
+    this.velocity = scale(sub(next, head.position), 1 / dt);
+    this.gait += distance(next, head.position) / this.stride;
+    return next;
   }
 
   private syncSegmentsFromBodyChain(): void {
@@ -309,117 +311,100 @@ export class CentipedeEngine {
     }
   }
 
+  private get stride(): number {
+    return Math.max(1, Math.min(this.config.strideLength, this.config.legLength * 0.85));
+  }
+
   private updateLegPairs(dt: number): void {
-    for (let index = 0; index < this.legPairs.length; index += 1) {
-      const pair = this.legPairs[index];
-      const previousPair = this.legPairs[index - 1];
-      this.updateLegPair(pair, previousPair, dt);
-    }
-  }
+    const cadence = Math.max(this.config.gaitFrequency, length(this.velocity) / this.stride);
+    const duration = Math.min(this.config.stepDuration, 0.41 / cadence);
+    for (const { segmentIndex, left, right } of this.legPairs) {
+      const segment = this.segments[segmentIndex];
+      const delta = this.segments[segmentIndex - 1].angle - this.segments[segmentIndex + 1].angle;
+      const bend = clamp(Math.sin(delta) * 2, -1, 1);
+      const leftMotion = this.moveAnchor(left, segment, bend);
+      const rightMotion = this.moveAnchor(right, segment, bend);
 
-  private updateLegPair(pair: LegPairState, previousPair: LegPairState | undefined, dt: number): void {
-    const segment = this.segments[pair.segmentIndex];
-    if (!segment) {
-      return;
-    }
-
-    this.updateLegAnchors(pair.left, segment);
-    this.updateLegAnchors(pair.right, segment);
-
-    if (pair.state === "idle") {
-      this.solveLegTo(pair.chainLeft, pair.left, pair.left.plantedFoot);
-      this.solveLegTo(pair.chainRight, pair.right, pair.right.plantedFoot);
-      pair.left.stepping = false;
-      pair.right.stepping = false;
-      pair.left.stepState = "idle";
-      pair.right.stepState = "idle";
-
-      const distLeft = distance(pair.left.plantedFoot, pair.left.defaultFoot);
-      const distRight = distance(pair.right.plantedFoot, pair.right.defaultFoot);
-      const threshold = Math.max(this.config.stepTriggerDistance, this.config.legLength * 0.48);
-      const desiredState = this.chooseStepSide(distLeft, distRight, threshold, previousPair?.state);
-
-      if (desiredState) {
-        pair.state = desiredState;
-        pair.moveLerp = 0;
-        const leg = desiredState === "left" ? pair.left : pair.right;
-        leg.stepStartFoot = leg.plantedFoot;
-        leg.targetFoot = leg.defaultFoot;
+      const leftDue = this.stepDue(left);
+      const rightDue = this.stepDue(right);
+      // Give the more extended leg priority. If its partner is mid-swing,
+      // transfer weight at the current foot position before lifting off.
+      const leftReach = left.stepping ? 0 : distance(left.root, left.foot);
+      const rightReach = right.stepping ? 0 : distance(right.root, right.foot);
+      const extension = Math.max(leftReach, rightReach) / this.config.legLength;
+      if (extension > 0.91) {
+        const next = leftReach > rightReach ? left : right;
+        const support = next === left ? right : left;
+        if (support.stepping) this.land(support, this.withinReach(support, support.foot));
+        this.startStep(next);
+      } else if (!left.stepping && !right.stepping && (leftDue || rightDue)) {
+        this.startStep(leftDue ? left : right);
       }
-
-      return;
-    }
-
-    pair.moveLerp = Math.min(1, pair.moveLerp + dt / Math.max(0.05, this.config.stepDuration));
-    const movingLeg = pair.state === "left" ? pair.left : pair.right;
-    const plantedLeg = pair.state === "left" ? pair.right : pair.left;
-    const movingChain = pair.state === "left" ? pair.chainLeft : pair.chainRight;
-    const plantedChain = pair.state === "left" ? pair.chainRight : pair.chainLeft;
-    const movingFoot = this.interpolateFoot(movingLeg.stepStartFoot, movingLeg.targetFoot, pair.moveLerp, movingLeg.side);
-
-    movingLeg.stepping = true;
-    movingLeg.stepProgress = pair.moveLerp;
-    movingLeg.stepState = pair.state;
-    movingLeg.foot = movingFoot;
-    plantedLeg.stepping = false;
-    plantedLeg.stepProgress = 0;
-    plantedLeg.stepState = "idle";
-
-    this.solveLegTo(movingChain, movingLeg, movingFoot);
-    this.solveLegTo(plantedChain, plantedLeg, plantedLeg.plantedFoot);
-
-    if (pair.moveLerp >= 1) {
-      movingLeg.plantedFoot = movingChain.getPosition(movingChain.size - 1);
-      movingLeg.foot = movingLeg.plantedFoot;
-      movingLeg.stepping = false;
-      movingLeg.stepProgress = 0;
-      movingLeg.stepState = "idle";
-      pair.state = "idle";
-      pair.moveLerp = 0;
+      const localSpeed = Math.max(length(leftMotion), length(rightMotion)) / dt;
+      const swingTime = Math.min(duration, 0.41 * this.stride / Math.max(1, localSpeed));
+      this.advanceLeg(left, leftMotion, dt, swingTime);
+      this.advanceLeg(right, rightMotion, dt, swingTime);
     }
   }
 
-  private chooseStepSide(
-    distLeft: number,
-    distRight: number,
-    threshold: number,
-    previousState: LegStepState | undefined,
-  ): LegStepState | null {
-    if (distLeft <= threshold && distRight <= threshold) {
-      return null;
-    }
-
-    let state: LegStepState = distLeft >= distRight ? "left" : "right";
-    if (previousState === "left") {
-      state = "right";
-    } else if (previousState === "right") {
-      state = "left";
-    }
-    return state;
-  }
-
-  private updateLegAnchors(leg: LegState, segment: SegmentState): void {
+  private moveAnchor(leg: LegState, segment: SegmentState, bend: number): Vec2 {
     leg.root = this.localToWorld(segment, leg.localRoot);
-    leg.defaultFoot = this.localToWorld(segment, leg.localDefaultFoot);
-    if (!leg.stepping) {
-      leg.targetFoot = leg.defaultFoot;
+    const previous = leg.defaultFoot;
+    // Tuck the inner legs towards the body to leave room at the centre of a bend.
+    const tuck = Math.max(0, leg.side * bend) * this.config.legLength * 0.22;
+    leg.defaultFoot = this.localToWorld(segment, vec(leg.localDefaultFoot.x - leg.side * tuck, 0));
+    return sub(leg.defaultFoot, previous);
+  }
+
+  private stepDue(leg: LegState): boolean {
+    const phase = (this.gait + leg.phaseOffset) % 1;
+    const due = phase < leg.lastPhase;
+    leg.lastPhase = phase;
+    const error = distance(leg.plantedFoot, leg.defaultFoot);
+    return (due && error > 2) || error > Math.min(this.config.stepTriggerDistance, this.stride * 0.65);
+  }
+
+  private startStep(leg: LegState): void {
+    leg.stepState = leg.side < 0 ? "left" : "right";
+    leg.stepping = true;
+    leg.stepStartFoot = leg.plantedFoot;
+    leg.stepProgress = 0;
+  }
+
+  private land(leg: LegState, point: Vec2): void {
+    leg.plantedFoot = point;
+    leg.targetFoot = point;
+    leg.stepping = false;
+    leg.stepState = "idle";
+    leg.stepProgress = 0;
+  }
+
+  private withinReach(leg: LegState, point: Vec2): Vec2 {
+    const span = sub(point, leg.root);
+    const reach = this.config.legLength * 0.87;
+    return length(span) > reach ? add(leg.root, scale(normalize(span), reach)) : point;
+  }
+
+  private advanceLeg(leg: LegState, motion: Vec2, dt: number, duration: number): void {
+    let foot = leg.plantedFoot;
+    if (leg.stepping) {
+      const t = Math.min(1, leg.stepProgress + Math.min(0.5, dt / duration));
+      leg.stepProgress = t;
+      const outward = normalize(sub(leg.defaultFoot, leg.root));
+      // Lead with the local velocity rather than the head's speed. The outside
+      // of a bend travels farther in the same time than the inside.
+      const lead = Math.min(this.stride * 0.45, length(motion) / dt * duration * (1.6 - t));
+      const predicted = add(leg.defaultFoot, scale(normalize(motion), lead));
+      const swing = lerp(leg.stepStartFoot, predicted, smoothstep(t));
+      const lift = Math.min(this.config.footLift * 0.55, this.stride * 0.18);
+      foot = sub(swing, scale(outward, Math.sin(Math.PI * t) * lift));
+      foot = this.withinReach(leg, foot);
+      leg.targetFoot = predicted;
+      if (t === 1) this.land(leg, foot);
     }
-  }
-
-  private solveLegTo(chain: IKChain2D, leg: LegState, footTarget: Vec2): void {
-    chain.pointTailTo(leg.root, footTarget);
-    const last = chain.size - 1;
-    leg.root = chain.getPosition(0);
-    leg.knee = chain.getPosition(Math.min(1, last));
-    leg.foot = chain.getPosition(last);
-    leg.chainPoints = Array.from({ length: chain.size }, (_unused, index) => chain.getPosition(index));
-  }
-
-  private interpolateFoot(start: Vec2, end: Vec2, t: number, side: -1 | 1): Vec2 {
-    const eased = clamp(t, 0, 1);
-    const base = lerp(start, end, eased);
-    const lift = Math.sin(eased * Math.PI) * this.config.footLift;
-    return add(base, vec(side * lift * 0.08, -lift));
+    leg.foot = foot;
+    leg.chainPoints = this.legJoints(leg.root, foot, leg.side);
+    leg.knee = leg.chainPoints[1];
   }
 
   private localToWorld(segment: SegmentState, local: Vec2): Vec2 {
@@ -433,13 +418,9 @@ export class CentipedeEngine {
     leg.knee = add(leg.knee, delta);
     leg.foot = add(leg.foot, delta);
     leg.defaultFoot = add(leg.defaultFoot, delta);
-    leg.plantedFoot = add(leg.plantedFoot, delta);
-    leg.targetFoot = add(leg.targetFoot, delta);
+    this.land(leg, leg.foot);
     leg.stepStartFoot = add(leg.stepStartFoot, delta);
     leg.chainPoints = leg.chainPoints.map((point) => add(point, delta));
-    leg.stepping = false;
-    leg.stepProgress = 0;
-    leg.stepState = "idle";
   }
 
   private keepInBounds(point: Vec2): Vec2 {

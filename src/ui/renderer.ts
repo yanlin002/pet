@@ -1,4 +1,4 @@
-import type { CreatureSnapshot, LegState, SegmentState } from "../engine/types";
+import type { CreatureSnapshot, SegmentState } from "../engine/types";
 
 export interface RenderOptions {
   debug: boolean;
@@ -36,7 +36,7 @@ export class CreatureRenderer {
     }
 
     this.ctx.save();
-    this.drawLegs(snapshot.legs, options.glow);
+    this.drawLegs(snapshot, options.glow);
     this.drawSpine(snapshot.segments, options.glow);
     this.drawHead(snapshot, options.glow);
 
@@ -55,37 +55,36 @@ export class CreatureRenderer {
     this.ctx.fillRect(0, 0, width, height);
   }
 
-  private drawLegs(legs: LegState[], glow: number): void {
-    for (const leg of legs) {
-      const alpha = leg.stepping ? 0.96 : 0.72;
-      this.ctx.save();
-      this.ctx.lineCap = "round";
-      this.ctx.lineJoin = "round";
-      this.ctx.shadowBlur = glow * 30;
-      this.ctx.shadowColor = "rgba(139, 219, 255, 0.72)";
-      this.ctx.strokeStyle = `rgba(214, 241, 255, ${alpha})`;
-      this.ctx.lineWidth = leg.stepping ? 1.65 : 1.25;
-      const points = leg.chainPoints.length >= 2 ? leg.chainPoints : [leg.root, leg.knee, leg.foot];
-      this.ctx.beginPath();
-      this.ctx.moveTo(points[0].x, points[0].y);
-      for (const point of points.slice(1)) {
-        this.ctx.lineTo(point.x, point.y);
+  private drawLegs({ legs, segments }: CreatureSnapshot, glow: number): void {
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.shadowColor = "rgba(139, 219, 255, 0.72)";
+    // Batch the glow and joints by gait phase instead of blurring every joint.
+    for (const swinging of [false, true]) {
+      const bones = new Path2D();
+      const joints = new Path2D();
+      for (const leg of legs) {
+        if (leg.stepping !== swinging) continue;
+        const hip = segments[leg.segmentIndex].position;
+        bones.moveTo(hip.x, hip.y);
+        for (const [index, point] of leg.chainPoints.entries()) {
+          bones.lineTo(point.x, point.y);
+          const radius = index === leg.chainPoints.length - 1 ? 1.55 : 1.1;
+          joints.moveTo(point.x + radius, point.y);
+          joints.arc(point.x, point.y, radius, 0, Math.PI * 2);
+        }
       }
-      this.ctx.stroke();
-
-      this.ctx.shadowBlur = glow * 18;
-      this.ctx.fillStyle = `rgba(234, 249, 255, ${leg.stepping ? 0.95 : 0.62})`;
-      for (const joint of points.slice(1, -1)) {
-        this.ctx.beginPath();
-        this.ctx.arc(joint.x, joint.y, 1.2, 0, Math.PI * 2);
-        this.ctx.fill();
-      }
-
-      this.ctx.beginPath();
-      this.ctx.arc(leg.foot.x, leg.foot.y, leg.stepping ? 2.2 : 1.55, 0, Math.PI * 2);
-      this.ctx.fill();
-      this.ctx.restore();
+      ctx.shadowBlur = glow * 14;
+      ctx.strokeStyle = swinging ? "rgba(218, 248, 255, 0.92)" : "rgba(184, 224, 247, 0.72)";
+      ctx.lineWidth = swinging ? 1.5 : 1.25;
+      ctx.stroke(bones);
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = swinging ? "rgba(237, 253, 255, 0.96)" : "rgba(219, 242, 255, 0.75)";
+      ctx.fill(joints);
     }
+    ctx.restore();
   }
 
   private drawSpine(segments: SegmentState[], glow: number): void {
@@ -128,8 +127,9 @@ export class CreatureRenderer {
     }
 
     const angle = Math.atan2(head.position.y - neck.position.y, head.position.x - neck.position.x);
-    const feelerA = angle - 0.55;
-    const feelerB = angle + 0.55;
+    const bearing = Math.atan2(snapshot.target.y - head.position.y, snapshot.target.x - head.position.x);
+    const steer = Math.sin(bearing - angle) * 0.32;
+    const time = performance.now() / 1000;
 
     this.ctx.save();
     this.ctx.shadowBlur = glow * 42;
@@ -137,23 +137,22 @@ export class CreatureRenderer {
     this.ctx.strokeStyle = "rgba(229, 249, 255, 0.92)";
     this.ctx.lineWidth = 1.2;
 
-    for (const feeler of [feelerA, feelerB]) {
-      const base = {
-        x: head.position.x + Math.cos(feeler) * 7,
-        y: head.position.y + Math.sin(feeler) * 7,
-      };
+    for (const side of [-1, 1]) {
+      const baseAngle = angle + side * 0.55;
+      const sweep = side * Math.sin(time * 4 + side * 0.8) * 0.14;
+      const tipAngle = baseAngle + steer + sweep;
       const tip = {
-        x: head.position.x + Math.cos(feeler) * 42,
-        y: head.position.y + Math.sin(feeler) * 42,
-      };
-      const bend = {
-        x: head.position.x + Math.cos(feeler + Math.sin(performance.now() * 0.002) * 0.25) * 25,
-        y: head.position.y + Math.sin(feeler + Math.cos(performance.now() * 0.002) * 0.22) * 25,
+        x: head.position.x + Math.cos(tipAngle) * 42,
+        y: head.position.y + Math.sin(tipAngle) * 42,
       };
       this.ctx.beginPath();
-      this.ctx.moveTo(base.x, base.y);
-      this.ctx.lineTo(bend.x, bend.y);
-      this.ctx.lineTo(tip.x, tip.y);
+      this.ctx.moveTo(head.position.x + Math.cos(baseAngle) * 7, head.position.y + Math.sin(baseAngle) * 7);
+      this.ctx.quadraticCurveTo(
+        head.position.x + Math.cos(baseAngle + side * 0.25) * 25,
+        head.position.y + Math.sin(baseAngle + side * 0.25) * 25,
+        tip.x,
+        tip.y,
+      );
       this.ctx.stroke();
       this.ctx.beginPath();
       this.ctx.arc(tip.x, tip.y, 1.7, 0, Math.PI * 2);
